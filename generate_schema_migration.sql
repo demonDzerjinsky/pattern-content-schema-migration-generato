@@ -18,7 +18,7 @@ DECLARE
     -- Configuration
     -- -------------------------------------------------------------------------
     v_target_schema     text    := 'public';
-    v_varchar_max_len   integer := 4194304; -- 4 * 1024 * 1024 characters (PG max: 10485760)
+    v_varchar_max_len   integer := 1048576;
     v_octet_max_bytes   integer := 4194304; -- 4 * 1024 * 1024 bytes (4 MiB)
     v_excluded_tables   text[]  := ARRAY[
         'databasechangelog',
