@@ -19,7 +19,7 @@ Edit the variables at the top of the `DECLARE` block in `generate_schema_migrati
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `v_target_schema` | `text` | `'public'` | Schema to inspect. Raises an exception if it does not exist. |
-| `v_varchar_max_len` | `integer` | `1048576` | Max char symbolc count |
+| `v_varchar_max_len` | `integer` | `1048576` | Max char symbols count |
 | `v_octet_max_bytes` | `integer` | `4194304` | Max serialized UTF-8 byte length (`4 MiB`) for `CHECK` constraints. |
 | `v_excluded_tables` | `text[]` | `ARRAY['databasechangelog', 'databasechangeloglock', 'flyway_schema_history']` | Regular table names to skip. Set to `ARRAY[]::text[]` to include all tables. |
 | `v_generate_forward` | `boolean` | `true` | Emit forward `ALTER TABLE` migration statements. |
