@@ -19,7 +19,7 @@
 | Переменная | Тип | Значение по умолчанию | Описание |
 | --- | --- | --- | --- |
 | `v_target_schema` | `text` | `'public'` | Анализируемая схема. Если схема не существует, выбрасывается исключение. |
-| `v_varchar_max_len` | `integer` | `4194304` | Максимальная длина в символах для `varchar(N)` (допустимый диапазон PostgreSQL: `1..10485760`). |
+| `v_varchar_max_len` | `integer` | `10485760` ||
 | `v_octet_max_bytes` | `integer` | `4194304` | Максимальный размер сериализованного значения в байтах UTF-8 (`4 MiB`) для `CHECK`-ограничений. |
 | `v_excluded_tables` | `text[]` | `ARRAY['databasechangelog', 'databasechangeloglock', 'flyway_schema_history']` | Имена обычных таблиц, которые следует пропустить. Укажите `ARRAY[]::text[]`, чтобы обрабатывать все таблицы. |
 | `v_generate_forward` | `boolean` | `true` | Генерировать прямые команды миграции `ALTER TABLE`. |
