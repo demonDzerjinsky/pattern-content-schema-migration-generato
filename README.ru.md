@@ -23,8 +23,8 @@
 | `v_octet_max_bytes` | `integer` | `4194304` | Максимальный размер сериализованного значения в байтах UTF-8 (`4 MiB`) для `CHECK`-ограничений. |
 | `v_excluded_tables` | `text[]` | `ARRAY['databasechangelog', 'databasechangeloglock', 'flyway_schema_history']` | Имена обычных таблиц, которые следует пропустить. Укажите `ARRAY[]::text[]`, чтобы обрабатывать все таблицы. |
 | `v_generate_forward` | `boolean` | `true` | Генерировать прямые команды миграции `ALTER TABLE`. |
-| `v_generate_precheck` | `boolean` | `false` | Генерировать `SELECT`-запросы для подсчёта существующих строк, превышающих лимиты, до запуска миграции. |
-| `v_generate_rollback` | `boolean` | `false` | Генерировать команды отката `ALTER TABLE`, восстанавливающие точные исходные типы (`text` или неограниченный `varchar`) и удаляющие добавленные `CHECK`-ограничения. |
+| `v_generate_precheck` | `boolean` | `true` | Генерировать проверки отсутствия строк, превышающих лимиты, до запуска миграции. При одновременном `v_generate_forward := true` оборачивает проверки и прямой DDL в условный блок `DO $$ ... END $$;`. |
+| `v_generate_rollback` | `boolean` | `false` | Генерировать команды отката `ALTER TABLE` (всегда отдельной секцией вне блока `DO $$`), восстанавливающие точные исходные типы (`text` или неограниченный `varchar`) и удаляющие добавленные `CHECK`-ограничения. |
 
 ## Правила работы
 
@@ -43,6 +43,13 @@
 | Ограниченный `varchar(N)`, где `N > limit` | *(нет)* | *(нет)* | Выводит `-- WARNING` со схемой, таблицей, колонкой и текущим значением `N`. |
 | `json`, `jsonb`, `text[]`, `varchar[]`, `json[]`, `jsonb[]` | `ALTER TABLE s.t ADD CONSTRAINT <name> CHECK (octet_length(c::text) <= <limit>);` | `ALTER TABLE s.t DROP CONSTRAINT IF EXISTS <name>;` | Пропускается, если ограничение с таким именем уже существует в `pg_constraint`. |
 | Пользовательские домены | *(нет)* | *(нет)* | Игнорируются (учитываются только базовые типы `pg_catalog` с `pg_type.typtype = 'b'`). |
+
+### Режимы вывода
+
+- **`v_generate_precheck := true` и `v_generate_forward := true` (по умолчанию — защищённая миграция):** генерирует единый блок PL/pgSQL `DO $$ ... END $$;` с массивом статусов `v_checks boolean[] := ARRAY[]::boolean[];` и итоговым флагом `v_all_checks_passed boolean;`. Для каждой целевой колонки выполняется быстрая проверка `v_checks[N] := NOT EXISTS (...)`, итоговый статус вычисляется через `COALESCE(true = ALL(v_checks), false)`, а все команды `ALTER TABLE` выполняются внутри `IF v_all_checks_passed THEN ... ELSE RAISE NOTICE '...'; END IF;` (при наличии нарушающих строк DDL пропускается с итоговым `RAISE NOTICE`).
+- **`v_generate_precheck := true` и `v_generate_forward := false`:** генерирует отдельные запросы `SELECT ... count(*) AS violating_rows` для точного подсчёта нарушающих строк по каждой колонке.
+- **`v_generate_precheck := false` и `v_generate_forward := true`:** генерирует отдельные команды `ALTER TABLE` без обёртки `DO $$`.
+- **`v_generate_rollback := true`:** всегда выводит отдельную секцию `-- === ROLLBACK DDL ===` вне/после блока `DO $$`.
 
 ### Именование ограничений
 

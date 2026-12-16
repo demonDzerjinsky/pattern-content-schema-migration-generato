@@ -28,7 +28,7 @@ DECLARE
 
     -- Output section toggles
     v_generate_forward  boolean := true;
-    v_generate_precheck boolean := false;
+    v_generate_precheck boolean := true;
     v_generate_rollback boolean := false;
 
     -- -------------------------------------------------------------------------
@@ -45,9 +45,11 @@ DECLARE
 
     v_warnings          text[]  := ARRAY[]::text[];
     v_prechecks         text[]  := ARRAY[]::text[];
+    v_guarded_prechecks text[]  := ARRAY[]::text[];
     v_forwards          text[]  := ARRAY[]::text[];
     v_rollbacks         text[]  := ARRAY[]::text[];
 
+    v_check_idx         integer := 0;
     v_line              text;
     r                   record;
 BEGIN
@@ -150,11 +152,22 @@ BEGIN
                 );
             END IF;
 
+            v_check_idx := v_check_idx + 1;
+
             v_prechecks := array_append(
                 v_prechecks,
                 format(
                     'SELECT %L AS table_name, %L AS column_name, count(*) AS violating_rows FROM %I.%I WHERE char_length(%I) > %s;',
                     r.table_name, r.column_name, v_target_schema, r.table_name, r.column_name, v_varchar_max_len
+                )
+            );
+
+            v_guarded_prechecks := array_append(
+                v_guarded_prechecks,
+                format(
+                    '    v_checks[%s] := NOT EXISTS (SELECT 1 FROM %I.%I AS t WHERE char_length(t.%I) > %s); -- %I.%I.%I',
+                    v_check_idx, v_target_schema, r.table_name, r.column_name, v_varchar_max_len,
+                    v_target_schema, r.table_name, r.column_name
                 )
             );
 
@@ -205,11 +218,22 @@ BEGIN
             CONTINUE;
         END IF;
 
+        v_check_idx := v_check_idx + 1;
+
         v_prechecks := array_append(
             v_prechecks,
             format(
                 'SELECT %L AS table_name, %L AS column_name, count(*) AS violating_rows FROM %I.%I WHERE octet_length(%I::text) > %s;',
                 r.table_name, r.column_name, v_target_schema, r.table_name, r.column_name, v_octet_max_bytes
+            )
+        );
+
+        v_guarded_prechecks := array_append(
+            v_guarded_prechecks,
+            format(
+                '    v_checks[%s] := NOT EXISTS (SELECT 1 FROM %I.%I AS t WHERE octet_length(t.%I::text) > %s); -- %I.%I.%I',
+                v_check_idx, v_target_schema, r.table_name, r.column_name, v_octet_max_bytes,
+                v_target_schema, r.table_name, r.column_name
             )
         );
 
@@ -245,18 +269,42 @@ BEGIN
         END LOOP;
     END IF;
 
-    IF v_generate_precheck AND array_length(v_prechecks, 1) IS NOT NULL THEN
-        RAISE NOTICE '-- === PRE-CHECK QUERIES (schema: %) ===', v_target_schema;
-        FOREACH v_line IN ARRAY v_prechecks LOOP
+    IF v_generate_precheck AND v_generate_forward AND array_length(v_forwards, 1) IS NOT NULL THEN
+        RAISE NOTICE '-- === GUARDED MIGRATION (schema: %) ===', v_target_schema;
+        RAISE NOTICE '%', 'DO $' || '$';
+        RAISE NOTICE 'DECLARE';
+        RAISE NOTICE '    v_checks boolean[] := ARRAY[]::boolean[];';
+        RAISE NOTICE '    v_all_checks_passed boolean;';
+        RAISE NOTICE 'BEGIN';
+        RAISE NOTICE '    -- Pre-checks (true = 0 violating rows, false = violating rows found)';
+        FOREACH v_line IN ARRAY v_guarded_prechecks LOOP
             RAISE NOTICE '%', v_line;
         END LOOP;
-    END IF;
-
-    IF v_generate_forward AND array_length(v_forwards, 1) IS NOT NULL THEN
-        RAISE NOTICE '-- === FORWARD MIGRATION DDL (schema: %) ===', v_target_schema;
+        RAISE NOTICE '    -- Final result status';
+        RAISE NOTICE '    v_all_checks_passed := COALESCE(true = ALL(v_checks), false);';
+        RAISE NOTICE '    -- Conditional forward migration DDL';
+        RAISE NOTICE '    IF v_all_checks_passed THEN';
         FOREACH v_line IN ARRAY v_forwards LOOP
-            RAISE NOTICE '%', v_line;
+            RAISE NOTICE '        %', v_line;
         END LOOP;
+        RAISE NOTICE '    ELSE';
+        RAISE NOTICE '        RAISE NOTICE ''Pre-check failed: one or more columns contain values exceeding configured limits. Forward migration DDL was skipped.'';';
+        RAISE NOTICE '    END IF;';
+        RAISE NOTICE '%', 'END $' || '$;';
+    ELSE
+        IF v_generate_precheck AND array_length(v_prechecks, 1) IS NOT NULL THEN
+            RAISE NOTICE '-- === PRE-CHECK QUERIES (schema: %) ===', v_target_schema;
+            FOREACH v_line IN ARRAY v_prechecks LOOP
+                RAISE NOTICE '%', v_line;
+            END LOOP;
+        END IF;
+
+        IF v_generate_forward AND array_length(v_forwards, 1) IS NOT NULL THEN
+            RAISE NOTICE '-- === FORWARD MIGRATION DDL (schema: %) ===', v_target_schema;
+            FOREACH v_line IN ARRAY v_forwards LOOP
+                RAISE NOTICE '%', v_line;
+            END LOOP;
+        END IF;
     END IF;
 
     IF v_generate_rollback AND array_length(v_rollbacks, 1) IS NOT NULL THEN

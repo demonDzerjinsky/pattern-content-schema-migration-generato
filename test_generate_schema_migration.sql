@@ -140,6 +140,7 @@ DECLARE
     v_constraint_hash   text;
     v_constraint_exists boolean;
     v_dependent_views   text;
+    v_check_idx         integer := 0;
     r                   record;
 BEGIN
     SELECT n.oid INTO v_schema_oid
@@ -217,10 +218,20 @@ BEGIN
                 RETURN NEXT;
             END IF;
 
+            v_check_idx := v_check_idx + 1;
+
             section := 'precheck';
             stmt := format(
                 'SELECT %L AS table_name, %L AS column_name, count(*) AS violating_rows FROM %I.%I WHERE char_length(%I) > %s;',
                 r.table_name, r.column_name, p_target_schema, r.table_name, r.column_name, p_varchar_max_len
+            );
+            RETURN NEXT;
+
+            section := 'guarded_precheck';
+            stmt := format(
+                '    v_checks[%s] := NOT EXISTS (SELECT 1 FROM %I.%I AS t WHERE char_length(t.%I) > %s); -- %I.%I.%I',
+                v_check_idx, p_target_schema, r.table_name, r.column_name, p_varchar_max_len,
+                p_target_schema, r.table_name, r.column_name
             );
             RETURN NEXT;
 
@@ -265,10 +276,20 @@ BEGIN
             CONTINUE;
         END IF;
 
+        v_check_idx := v_check_idx + 1;
+
         section := 'precheck';
         stmt := format(
             'SELECT %L AS table_name, %L AS column_name, count(*) AS violating_rows FROM %I.%I WHERE octet_length(%I::text) > %s;',
             r.table_name, r.column_name, p_target_schema, r.table_name, r.column_name, p_octet_max_bytes
+        );
+        RETURN NEXT;
+
+        section := 'guarded_precheck';
+        stmt := format(
+            '    v_checks[%s] := NOT EXISTS (SELECT 1 FROM %I.%I AS t WHERE octet_length(t.%I::text) > %s); -- %I.%I.%I',
+            v_check_idx, p_target_schema, r.table_name, r.column_name, p_octet_max_bytes,
+            p_target_schema, r.table_name, r.column_name
         );
         RETURN NEXT;
 
@@ -294,13 +315,15 @@ $$;
 -- =============================================================================
 DO $$
 DECLARE
-    v_warnings         text[];
-    v_prechecks        text[];
-    v_forwards         text[];
-    v_rollbacks        text[];
-    v_remaining        text[];
-    v_stmt             text;
-    v_tbl              text;
+    v_warnings          text[];
+    v_prechecks         text[];
+    v_guarded_prechecks text[];
+    v_forwards          text[];
+    v_rollbacks         text[];
+    v_remaining         text[];
+    v_stmt              text;
+    v_guarded_block     text;
+    v_tbl               text;
     v_col              text;
     v_violations       bigint;
     v_typname          text;
@@ -310,11 +333,12 @@ DECLARE
     v_limit            integer := 100;
 BEGIN
     SELECT
-        COALESCE(array_agg(stmt) FILTER (WHERE section = 'warning'),  ARRAY[]::text[]),
-        COALESCE(array_agg(stmt) FILTER (WHERE section = 'precheck'), ARRAY[]::text[]),
-        COALESCE(array_agg(stmt) FILTER (WHERE section = 'forward'),  ARRAY[]::text[]),
-        COALESCE(array_agg(stmt) FILTER (WHERE section = 'rollback'), ARRAY[]::text[])
-      INTO v_warnings, v_prechecks, v_forwards, v_rollbacks
+        COALESCE(array_agg(stmt) FILTER (WHERE section = 'warning'),          ARRAY[]::text[]),
+        COALESCE(array_agg(stmt) FILTER (WHERE section = 'precheck'),         ARRAY[]::text[]),
+        COALESCE(array_agg(stmt) FILTER (WHERE section = 'guarded_precheck'), ARRAY[]::text[]),
+        COALESCE(array_agg(stmt) FILTER (WHERE section = 'forward'),          ARRAY[]::text[]),
+        COALESCE(array_agg(stmt) FILTER (WHERE section = 'rollback'),         ARRAY[]::text[])
+      INTO v_warnings, v_prechecks, v_guarded_prechecks, v_forwards, v_rollbacks
       FROM mig_gen_test_schema._run_generator('mig_gen_test_schema', v_limit, v_limit, v_excluded);
 
     -- 1. Expect exactly 2 warnings: bounded_over_vc + body_text view/matview dependency
@@ -347,6 +371,10 @@ BEGIN
         RAISE EXCEPTION 'Expected 12 forward DDL statements, got %: %', array_length(v_forwards, 1), v_forwards;
     END IF;
 
+    IF array_length(v_guarded_prechecks, 1) IS DISTINCT FROM 12 THEN
+        RAISE EXCEPTION 'Expected 12 guarded pre-check statements, got %: %', array_length(v_guarded_prechecks, 1), v_guarded_prechecks;
+    END IF;
+
     -- Verify excluded, partitioned, domain, already-constrained, bounded_ok/exact/over are NOT in forwards
     IF EXISTS (
         SELECT 1 FROM unnest(v_forwards) f
@@ -367,6 +395,13 @@ BEGIN
         RAISE EXCEPTION 'Missing properly quoted ALTER COLUMN statement for "Order Details"."select". Forwards: %', v_forwards;
     END IF;
 
+    IF NOT EXISTS (
+        SELECT 1 FROM unnest(v_guarded_prechecks) gp
+        WHERE gp LIKE '%mig_gen_test_schema."Order Details" AS t WHERE char_length(t."select") > 100%'
+    ) THEN
+        RAISE EXCEPTION 'Missing properly quoted guarded pre-check for "Order Details"."select". Guarded prechecks: %', v_guarded_prechecks;
+    END IF;
+
     -- Verify rollback preserves original types (varchar vs text)
     IF NOT ('ALTER TABLE mig_gen_test_schema.sample_items ALTER COLUMN unbounded_vc TYPE varchar;' = ANY(v_rollbacks)) THEN
         RAISE EXCEPTION 'Rollback did not restore unbounded_vc to varchar. Rollbacks: %', v_rollbacks;
@@ -383,13 +418,55 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- 4. Drop dependent views (as warned!) and execute every generated forward DDL statement
+    -- 4. Drop dependent views (as warned!) and assemble guarded DO block
     DROP VIEW mig_gen_test_schema.v_sample_items;
     DROP MATERIALIZED VIEW mig_gen_test_schema.mv_sample_items;
 
-    FOREACH v_stmt IN ARRAY v_forwards LOOP
-        EXECUTE v_stmt;
-    END LOOP;
+    v_guarded_block :=
+        'DO $' || '$' || E'\n'
+        || 'DECLARE' || E'\n'
+        || '    v_checks boolean[] := ARRAY[]::boolean[];' || E'\n'
+        || '    v_all_checks_passed boolean;' || E'\n'
+        || 'BEGIN' || E'\n'
+        || array_to_string(v_guarded_prechecks, E'\n') || E'\n'
+        || '    v_all_checks_passed := COALESCE(true = ALL(v_checks), false);' || E'\n'
+        || '    IF v_all_checks_passed THEN' || E'\n'
+        || '        ' || array_to_string(v_forwards, E'\n        ') || E'\n'
+        || '    ELSE' || E'\n'
+        || '        RAISE NOTICE ''Pre-check failed: one or more columns contain values exceeding configured limits. Forward migration DDL was skipped.'';' || E'\n'
+        || '    END IF;' || E'\n'
+        || 'END $' || '$;';
+
+    -- 4a. Guarded DO block with a violating row: must complete without exception and skip all DDL
+    INSERT INTO mig_gen_test_schema.sample_items (id, meta_jsonb)
+    VALUES (999, jsonb_build_object('big', repeat('z', 120)));
+
+    EXECUTE v_guarded_block;
+
+    SELECT t.typname, a.atttypmod
+      INTO v_typname, v_typmod
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+     WHERE a.attrelid = 'mig_gen_test_schema.sample_items'::regclass
+       AND a.attname = 'body_text';
+
+    IF v_typname <> 'text' THEN
+        RAISE EXCEPTION 'Guarded DO block altered body_text despite failing pre-check! Got %(%)', v_typname, v_typmod;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'mig_gen_test_schema.sample_items'::regclass
+           AND conname = 'chk_sample_items_meta_jsonb_max_size'
+    ) THEN
+        RAISE EXCEPTION 'Guarded DO block added CHECK constraint despite failing pre-check!';
+    END IF;
+
+    DELETE FROM mig_gen_test_schema.sample_items WHERE id = 999;
+
+    -- 4b. Guarded DO block with clean data: must apply all forward DDL statements
+    EXECUTE v_guarded_block;
 
     -- 5. Verify column types after forward DDL
     SELECT t.typname, a.atttypmod
@@ -485,7 +562,7 @@ BEGIN
         RAISE EXCEPTION 'Expected 12 forward statements after rollback, got %', array_length(v_remaining, 1);
     END IF;
 
-    RAISE NOTICE 'ALL TESTS PASSED (12 forward DDL, 2 warnings, pre-checks, enforcement, idempotency, rollback verified).';
+    RAISE NOTICE 'ALL TESTS PASSED (12 forward DDL, 2 warnings, guarded DO fail/pass paths, pre-checks, enforcement, idempotency, rollback verified).';
 END $$;
 
 ROLLBACK;

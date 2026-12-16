@@ -23,8 +23,8 @@ Edit the variables at the top of the `DECLARE` block in `generate_schema_migrati
 | `v_octet_max_bytes` | `integer` | `4194304` | Max serialized UTF-8 byte length (`4 MiB`) for `CHECK` constraints. |
 | `v_excluded_tables` | `text[]` | `ARRAY['databasechangelog', 'databasechangeloglock', 'flyway_schema_history']` | Regular table names to skip. Set to `ARRAY[]::text[]` to include all tables. |
 | `v_generate_forward` | `boolean` | `true` | Emit forward `ALTER TABLE` migration statements. |
-| `v_generate_precheck` | `boolean` | `false` | Emit `SELECT` queries to count existing rows violating the limits before migrating. |
-| `v_generate_rollback` | `boolean` | `false` | Emit rollback `ALTER TABLE` statements restoring exact original types (`text` vs unbounded `varchar`) and dropping added `CHECK` constraints. |
+| `v_generate_precheck` | `boolean` | `true` | Emit pre-checks to verify no existing rows violate the limits before migrating. When combined with `v_generate_forward := true`, wraps pre-checks and forward DDL in a guarded `DO $$ ... END $$;` block. |
+| `v_generate_rollback` | `boolean` | `false` | Emit rollback `ALTER TABLE` statements (always as a standalone section outside any guarded `DO $$` block) restoring exact original types (`text` vs unbounded `varchar`) and dropping added `CHECK` constraints. |
 
 ## Behavior Rules
 
@@ -43,6 +43,13 @@ Edit the variables at the top of the `DECLARE` block in `generate_schema_migrati
 | Bounded `varchar(N)` where `N > limit` | *(none)* | *(none)* | Emits `-- WARNING` with schema, table, column, and current `N`. |
 | `json`, `jsonb`, `text[]`, `varchar[]`, `json[]`, `jsonb[]` | `ALTER TABLE s.t ADD CONSTRAINT <name> CHECK (octet_length(c::text) <= <limit>);` | `ALTER TABLE s.t DROP CONSTRAINT IF EXISTS <name>;` | Skipped if the constraint name already exists in `pg_constraint`. |
 | Custom domains | *(none)* | *(none)* | Ignored (`pg_type.typtype = 'b'` & `pg_catalog` only). |
+
+### Output Modes
+
+- **`v_generate_precheck := true` and `v_generate_forward := true` (default — Guarded Migration):** Emits a single PL/pgSQL `DO $$ ... END $$;` block declaring `v_checks boolean[] := ARRAY[]::boolean[];` and `v_all_checks_passed boolean;`. Each target column is verified via short-circuit `v_checks[N] := NOT EXISTS (...)`, the final status is computed with `COALESCE(true = ALL(v_checks), false)`, and all forward `ALTER TABLE` statements run inside `IF v_all_checks_passed THEN ... ELSE RAISE NOTICE '...'; END IF;` (skipping DDL with a summary notice if any column has violating rows).
+- **`v_generate_precheck := true` and `v_generate_forward := false`:** Emits standalone `SELECT ... count(*) AS violating_rows` queries to inspect exact violation counts per column.
+- **`v_generate_precheck := false` and `v_generate_forward := true`:** Emits standalone `ALTER TABLE` statements without a `DO $$` wrapper.
+- **`v_generate_rollback := true`:** Always emits a standalone `-- === ROLLBACK DDL ===` section outside/after any guarded `DO $$` block.
 
 ### Constraint Naming
 
